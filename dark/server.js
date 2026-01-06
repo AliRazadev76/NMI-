@@ -6,94 +6,113 @@ const qs = require('querystring');
 
 const app = express();
 
-/* ================= Middleware ================= */
-app.use(cors({
-    origin: process.env.FRONTEND_URL,
-    methods: ['POST', 'GET'],
-    allowedHeaders: ['Content-Type']
-}));
+/* ===== Middleware ===== */
+app.use(cors({ origin: process.env.FRONTEND_URL }));
 app.use(express.json());
 
-/* ================= Health Check ================= */
+/* ===== Health Check ===== */
 app.get('/api/health', (req, res) => {
-    res.json({ status: 'OK' });
+    res.json({ status: 'OK', mode: 'LIVE' });
 });
 
-/* ================= PAYMENT (STEP 3 ONLY) =================
-   Frontend se sirf:
-   cardNumber, expiryDate (MM/YY), cvv, amount
-   ayega aur charge ho jayega
-========================================================== */
+/* ===== LIVE PAYMENT ENDPOINT ===== */
 app.post('/api/process-payment', async (req, res) => {
     try {
-        const { cardNumber, expiryDate, cvv, amount } = req.body;
+        console.log('💳 LIVE payment request:', req.body);
+
+        const {
+            cardNumber,
+            expiryDate, // MM/YY
+            cvv,
+            amount,
+            firstName,
+            lastName,
+            email,
+            address,
+            city,
+            state,
+            zip,
+            country
+        } = req.body;
 
         if (!cardNumber || !expiryDate || !cvv || !amount) {
             return res.status(400).json({
                 success: false,
-                error: 'Missing required fields'
+                error: 'Missing card details'
             });
         }
 
-        // MM/YY → MMYYYY
+        // MM/YY → MMYY (NMI REQUIRED)
         const [month, year] = expiryDate.split('/');
-        const formattedExpiry = month + (year.length === 2 ? '20' + year : year);
+        const ccexp = month + year.slice(-2);
 
-        const payload = {
+        /* ===== LIVE NMI PAYLOAD ===== */
+        const payload = qs.stringify({
             security_key: process.env.NMI_API_KEY,
             type: 'sale',
             amount: Number(amount).toFixed(2),
+
             ccnumber: cardNumber.replace(/\s/g, ''),
-            ccexp: formattedExpiry,
-            cvv: cvv
-        };
+            ccexp: ccexp,
+            cvv: cvv,
+
+            first_name: firstName || 'Customer',
+            last_name: lastName || 'Name',
+            email: email || 'customer@email.com',
+
+            address1: address,
+            city: city,
+            state: state,
+            zip: zip,
+            country: country || 'US',
+
+            ipaddress: req.headers['x-forwarded-for'] || req.socket.remoteAddress,
+            currency: 'USD'
+        });
+
+        console.log('➡️ Sending LIVE request to NMI');
 
         const response = await axios.post(
             process.env.NMI_API_URL,
-            qs.stringify(payload), // 🔥 MOST IMPORTANT
-            {
-                headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded'
-                },
-                timeout: 10000
-            }
+            payload,
+            { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 15000 }
         );
 
-        // NMI success = response = "1"
-        if (response.data.response === '1') {
+        console.log('⬅️ Raw NMI Response:', response.data);
+
+        // Parse NMI response
+        const data = qs.parse(response.data);
+
+        if (data.response === '1') {
+            console.log(`✅ LIVE CHARGED: $${amount}, TXN: ${data.transactionid}`);
+
             return res.json({
                 success: true,
-                transaction_id: response.data.transactionid,
-                message: response.data.responsetext
+                transaction_id: data.transactionid,
+                auth_code: data.authcode,
+                message: data.responsetext
             });
         } else {
+            console.error('❌ DECLINED:', data.responsetext);
+
             return res.status(402).json({
                 success: false,
-                message: response.data.responsetext
+                reason: data.responsetext,
+                response_code: data.response_code
             });
         }
 
     } catch (err) {
-        console.error('NMI Payment Error:', err.response?.data || err.message);
-
-        // HTML response guard
-        if (typeof err.response?.data === 'string' &&
-            err.response.data.includes('<!DOCTYPE')) {
-            return res.status(502).json({
-                success: false,
-                error: 'NMI API URL ya request format ghalat hai'
-            });
-        }
-
+        console.error('🚨 NMI LIVE ERROR:', err.response?.data || err.message);
         res.status(500).json({
             success: false,
-            error: err.message
+            error: 'Live payment failed'
         });
     }
 });
 
-/* ================= Server ================= */
+/* ===== Start Server ===== */
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-    console.log(`✅ Server running on port ${PORT}`);
+    console.log(`🔥 LIVE NMI SERVER RUNNING on port ${PORT}`);
 });
